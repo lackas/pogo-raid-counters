@@ -246,20 +246,66 @@ ICON_ENTRY_RE = re.compile(
 )
 
 
-# Chunks that have held the icon table, most recently first. Pokebattler
-# split it out of `pokebattler-*` into a dedicated `pokemon-icons-*` chunk
-# some time before 2026-11-14; the old chunk kept ten stale Mega entries, so
-# the scrape still "succeeded" and every boss silently lost its picture.
-# Hence: try every candidate and keep the richest table, instead of trusting
-# the first one that yields anything at all.
+# Chunks that have held the icon table, most recently first. It keeps moving:
+# out of `pokebattler-*` into a dedicated `pokemon-icons-*` chunk some time
+# before 2026-11-14, and into `raidTierList-*` before 2026-11-30. Each time
+# the abandoned chunk kept a handful of stale Mega entries, so the scrape
+# still "succeeded" and every boss silently lost its picture.
+#
+# These names are therefore only a shortcut, not the mechanism: they save the
+# sweep in `fetch_icon_map()` on a normal run. Keep the newest first and do
+# not delete the old ones -- probing a dead chunk costs one request.
 ICON_CHUNK_PATTERNS = (
+    r"assets/(raidTierList-[A-Za-z0-9_-]+\.js)",
     r"assets/(pokemon-icons-[A-Za-z0-9_-]+\.js)",
     r"assets/(pokebattler-[A-Za-z0-9_-]+\.js)",
 )
 
+# Any chunk the entry bundle references, for the fallback sweep.
+ANY_CHUNK_RE = re.compile(r"assets/([A-Za-z0-9][A-Za-z0-9._-]*\.js)")
+
+# Names that have held the table or sound like they might. Pure ordering for
+# the sweep -- it changes how many requests it takes to find the table, never
+# which table is found.
+ICON_CHUNK_HINTS = re.compile(r"icon|pokemon|sprite|raid|boss|tier", re.IGNORECASE)
+
 # Below this, assume we found a leftover rather than the real table. The real
-# one carried 2332 entries on 2026-11-14, the stale chunk 10.
+# one carried 2332 entries on 2026-11-14 and 2329 on 2026-11-30, the stale
+# chunks 10 and 16.
 MIN_ICON_ENTRIES = 100
+
+
+def _tried_summary(tried: list[str]) -> str:
+    """Condense a probe log: 230 chunk names in a warning is unreadable."""
+    hits = [t for t in tried if not t.endswith("=0")]
+    return f"{len(tried)} chunks probed, non-empty: {', '.join(hits) or 'none'}"
+
+
+def _probe_icon_chunks(
+    session: requests.Session, names, best: dict[str, str] | None = None
+) -> tuple[dict[str, str], list[str]]:
+    """Fetch each chunk in turn and keep the richest icon table found.
+
+    Stops as soon as a table clears MIN_ICON_ENTRIES, so the sweep over the
+    whole bundle normally ends after a few requests. A chunk that fails to
+    load is noted and skipped: one 404 must not cost us the others.
+    """
+    best = dict(best or {})
+    tried: list[str] = []
+    for name in names:
+        if len(best) >= MIN_ICON_ENTRIES:
+            break
+        try:
+            chunk = session.get(f"{POKEBATTLER_SITE}/assets/{name}", timeout=30).text
+        except requests.RequestException as exc:
+            tried.append(f"{name}=error")
+            log.debug("Icon chunk %s unreachable: %s", name, exc)
+            continue
+        candidate = dict(ICON_ENTRY_RE.findall(chunk))
+        tried.append(f"{name}={len(candidate)}")
+        if len(candidate) > len(best):
+            best = candidate
+    return best, tried
 
 
 def fetch_icon_map(session: requests.Session) -> dict[str, str]:
@@ -276,27 +322,49 @@ def fetch_icon_map(session: requests.Session) -> dict[str, str]:
             raise RuntimeError("entry bundle not referenced in page")
         bundle = session.get(f"{POKEBATTLER_SITE}{entry_match.group(1)}", timeout=30).text
 
-        best: dict[str, str] = {}
-        tried = []
-        for pattern in ICON_CHUNK_PATTERNS:
-            for name in dict.fromkeys(re.findall(pattern, bundle)):
-                chunk = session.get(f"{POKEBATTLER_SITE}/assets/{name}", timeout=30).text
-                candidate = dict(ICON_ENTRY_RE.findall(chunk))
-                tried.append(f"{name}={len(candidate)}")
-                if len(candidate) > len(best):
-                    best = candidate
-            if len(best) >= MIN_ICON_ENTRIES:
-                break
+        known = list(
+            dict.fromkeys(
+                name
+                for pattern in ICON_CHUNK_PATTERNS
+                for name in re.findall(pattern, bundle)
+            )
+        )
+        best, tried = _probe_icon_chunks(session, known)
+
+        if len(best) < MIN_ICON_ENTRIES:
+            # The known names have gone stale again. Sweep every chunk the
+            # bundle references rather than serve a pictureless site until
+            # someone notices: ~230 requests, but only on the run where the
+            # shortcut stopped working, and the log then names the chunk to
+            # put at the top of ICON_CHUNK_PATTERNS.
+            log.warning(
+                "Known icon chunks came up short (%s) -- sweeping the bundle",
+                _tried_summary(tried),
+            )
+            seen = set(known)
+            sweep = [
+                name
+                for name in sorted(
+                    dict.fromkeys(ANY_CHUNK_RE.findall(bundle)),
+                    key=lambda n: (not ICON_CHUNK_HINTS.search(n), n),
+                )
+                if name not in seen
+            ]
+            best, swept = _probe_icon_chunks(session, sweep, best)
+            tried += swept
+            found = [t for t in swept if not t.endswith("=0") and not t.endswith("=error")]
+            if found:
+                log.warning("Icon table now lives in: %s", ", ".join(found))
 
         if not best:
-            raise RuntimeError(f"icon table not found (tried {', '.join(tried) or 'nothing'})")
+            raise RuntimeError(f"icon table not found ({_tried_summary(tried)})")
         if len(best) < MIN_ICON_ENTRIES:
             # Loud, because the symptom is invisible: bosses just lose their
             # pictures and nothing else breaks.
             log.warning(
-                "Icon table suspiciously small: %d entries (tried %s) -- "
-                "Pokebattler probably moved it again",
-                len(best), ", ".join(tried),
+                "Icon table suspiciously small: %d entries (%s) -- Pokebattler "
+                "probably moved it out of the asset bundle entirely",
+                len(best), _tried_summary(tried),
             )
         log.info("Icon table: %d entries", len(best))
         return best

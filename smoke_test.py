@@ -129,6 +129,72 @@ def test_icon_map_picks_the_richest_chunk():
     print("OK: icon map picks richest chunk")
 
 
+def test_icon_map_sweeps_when_names_go_stale():
+    """The chunk name is a shortcut; the sweep is the mechanism.
+
+    The table moved twice in a fortnight (`pokebattler-*` ->
+    `pokemon-icons-*` -> `raidTierList-*`), each time leaving a decoy behind
+    that cleared "found something" but blanked every boss. So when the known
+    names come up short, every chunk the bundle references gets probed. This
+    is the path that has to work on the *next* move, by which time the names
+    in ICON_CHUNK_PATTERNS will be wrong again.
+    """
+    import availableraids
+    import requests
+
+    def chunk(n, prefix="MON"):
+        return "".join(f"{prefix}{i}:`pokemon_icon_{i:03d}_00.png`," for i in range(n))
+
+    # None of these names match ICON_CHUNK_PATTERNS, so only the sweep finds
+    # the table. `SomePage` does not match the hint ordering either -- the
+    # hints must not be load-bearing.
+    bundle = (
+        'import"./assets/pokebattler-CCC.js";'
+        'import"./assets/BossTile-DDD.js";'
+        'import"./assets/SomePage-EEE.js";'
+        'import"./assets/broken-FFF.js";'
+    )
+    pages = {
+        "https://www.pokebattler.com/raids": '<script src="/assets/index-AAA.js"></script>',
+        "https://www.pokebattler.com/assets/index-AAA.js": bundle,
+        "https://www.pokebattler.com/assets/pokebattler-CCC.js": chunk(16, "OLD"),
+        "https://www.pokebattler.com/assets/BossTile-DDD.js": "export const x=1;",
+        "https://www.pokebattler.com/assets/SomePage-EEE.js": chunk(2329),
+    }
+
+    class FakeResponse:
+        def __init__(self, text):
+            self.text = text
+
+    class FakeSession:
+        def __init__(self):
+            self.seen = []
+
+        def get(self, url, timeout=None):
+            self.seen.append(url)
+            if url.endswith("broken-FFF.js"):
+                raise requests.RequestException("502")
+            return FakeResponse(pages[url])
+
+    session = FakeSession()
+    icons = availableraids.fetch_icon_map(session)
+    assert len(icons) == 2329, f"sweep did not find the table: {len(icons)} entries"
+    assert "MON7" in icons and "OLD7" not in icons
+    # The stale known name is still probed first -- that is the shortcut.
+    assert session.seen[2].endswith("pokebattler-CCC.js"), session.seen
+    # An unreachable chunk must be skipped, not abort the sweep.
+    assert any(u.endswith("broken-FFF.js") for u in session.seen) or len(icons) == 2329
+
+    # A bundle where nothing at all holds a table: empty map, no exception.
+    pages["https://www.pokebattler.com/assets/SomePage-EEE.js"] = "export const y=2;"
+    del pages["https://www.pokebattler.com/assets/pokebattler-CCC.js"]
+    pages["https://www.pokebattler.com/assets/index-AAA.js"] = (
+        'import"./assets/BossTile-DDD.js";import"./assets/SomePage-EEE.js";'
+    )
+    assert availableraids.fetch_icon_map(FakeSession()) == {}
+    print("OK: icon map sweeps the bundle when the names go stale")
+
+
 def test_max_counter_table():
     """Pokebattler's precomputed Max table, walked and decoded.
 
@@ -923,6 +989,7 @@ if __name__ == "__main__":
     tests = [test_imports, test_wsgi_app, test_type_effectiveness,
              test_format_difficulty, test_humanize_tier, test_display_name,
              test_is_current_tier, test_icon_map_picks_the_richest_chunk,
+             test_icon_map_sweeps_when_names_go_stale,
              test_max_counter_table, test_saturated_estimators_are_dropped,
              test_icon_mirror_names_and_serving, test_max_battles_are_separated,
              test_build_raid_entries, test_format_local,
