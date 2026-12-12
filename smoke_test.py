@@ -76,123 +76,95 @@ def test_is_current_tier():
     print("OK: is_current_tier")
 
 
-def test_icon_map_picks_the_richest_chunk():
-    """Pokebattler moved the icon table and left a decoy behind.
+def test_icon_index_from_listing():
+    """Icons are looked up in PokeMiners' file listing, not guessed.
 
-    Before 2026-11-14 the scraper took the first chunk that matched
-    `pokebattler-*`. When the table was split out into `pokemon-icons-*`, the
-    old chunk still held ten stale Mega entries -- so the scrape "succeeded",
-    returned 10 entries, and every boss on the site silently lost its picture.
-    Nothing else broke, which is what made it hard to notice.
+    The old route scraped a pokemonId -> filename table out of a hash-named
+    Pokebattler chunk. That chunk moved twice, each time leaving a decoy
+    behind, and the table it produced was wrong anyway: measured 2026-12-12,
+    127 PvP entries pointed at pokemon_icon_201_00.png, which is Unown.
     """
     import availableraids
 
-    def chunk(n, prefix="MON"):
-        return "".join(f"{prefix}{i}:`pokemon_icon_{i:03d}_00.png`," for i in range(n))
+    index = availableraids.parse_icon_listing([
+        "pm633.icon.png",
+        "pm37.icon.png",
+        "pm37.fALOLA.icon.png",
+        "pm681.fBLADE.icon.png",
+        "pm681.fSHIELD.icon.png",
+        "pm898.fICE_RIDER.icon.png",
+        "pm898.fICE.icon.png",
+        # Variants we do not want as the species picture.
+        "pm633.s.icon.png",
+        "pm257.g2.icon.png",
+        "pm25.fKURTA.icon.png",
+        "not-an-icon.png",
+    ])
+    assert set(index) == {633, 37, 681, 898, 25}, index.keys()
+    assert index[633] == [(None, "pm633.icon.png")], "shiny leaked into the index"
 
-    pages = {
-        "https://www.pokebattler.com/raids": '<script src="/assets/index-AAA.js"></script>',
-        "https://www.pokebattler.com/assets/index-AAA.js":
-            'import"./assets/pokemon-icons-BBB.js";import"./assets/pokebattler-CCC.js";',
-        # The real table, and the decoy that used to win.
-        "https://www.pokebattler.com/assets/pokemon-icons-BBB.js": chunk(150),
-        "https://www.pokebattler.com/assets/pokebattler-CCC.js": chunk(10, "OLD"),
+    dex = {
+        "DEINO": 633,
+        "VULPIX": 37,
+        "VULPIX_ALOLA_FORM": 37,
+        "VULPIX_SHADOW_FORM": 37,
+        "AEGISLASH": 681,
+        "CALYREX_ICE_RIDER_FORM": 898,
     }
+    def name(slug):
+        return availableraids.icon_name(slug, index, dex)
 
-    class FakeResponse:
-        def __init__(self, text):
-            self.text = text
+    assert name("DEINO") == "pm633.icon.png"
+    assert name("VULPIX") == "pm37.icon.png", "plain form must not take ALOLA"
+    assert name("VULPIX_ALOLA_FORM") == "pm37.fALOLA.icon.png"
+    # Shadow forms reuse the base picture, as the site itself does.
+    assert name("VULPIX_SHADOW_FORM") == "pm37.icon.png"
+    # Longest form wins: ICE would also match CALYREX_ICE_RIDER_FORM.
+    assert name("CALYREX_ICE_RIDER_FORM") == "pm898.fICE_RIDER.icon.png"
+    # Aegislash is published only as forms. Any of its own pictures beats
+    # none -- and beats showing Unown.
+    assert name("AEGISLASH") in {"pm681.fBLADE.icon.png", "pm681.fSHIELD.icon.png"}
+    # Unknown species: no picture, never a wrong one.
+    assert name("MISSINGNO") is None
+    assert availableraids.icon_name("DEINO", {}, dex) is None
 
-    class FakeSession:
-        def __init__(self):
-            self.seen = []
-
-        def get(self, url, timeout=None):
-            self.seen.append(url)
-            return FakeResponse(pages[url])
-
-    session = FakeSession()
-    icons = availableraids.fetch_icon_map(session)
-    assert len(icons) == 150, f"took the wrong chunk: {len(icons)} entries"
-    assert "MON7" in icons and "OLD7" not in icons
-
-    # And the degenerate case: only the decoy exists. Still no crash, still a
-    # usable (if poor) map -- icons are decoration and must never fail a run.
-    pages["https://www.pokebattler.com/assets/index-AAA.js"] = \
-        'import"./assets/pokebattler-CCC.js";'
-    icons = availableraids.fetch_icon_map(FakeSession())
-    assert len(icons) == 10
-
-    # A page with no bundle at all yields an empty map, not an exception.
-    pages["https://www.pokebattler.com/raids"] = "<html>no bundle here</html>"
-    assert availableraids.fetch_icon_map(FakeSession()) == {}
-    print("OK: icon map picks richest chunk")
+    print("OK: icon index from listing")
 
 
-def test_icon_map_sweeps_when_names_go_stale():
-    """The chunk name is a shortcut; the sweep is the mechanism.
-
-    The table moved twice in a fortnight (`pokebattler-*` ->
-    `pokemon-icons-*` -> `raidTierList-*`), each time leaving a decoy behind
-    that cleared "found something" but blanked every boss. So when the known
-    names come up short, every chunk the bundle references gets probed. This
-    is the path that has to work on the *next* move, by which time the names
-    in ICON_CHUNK_PATTERNS will be wrong again.
-    """
+def test_icon_index_survives_a_broken_listing():
+    """A failure here costs pictures, never the run."""
     import availableraids
-    import requests
-
-    def chunk(n, prefix="MON"):
-        return "".join(f"{prefix}{i}:`pokemon_icon_{i:03d}_00.png`," for i in range(n))
-
-    # None of these names match ICON_CHUNK_PATTERNS, so only the sweep finds
-    # the table. `SomePage` does not match the hint ordering either -- the
-    # hints must not be load-bearing.
-    bundle = (
-        'import"./assets/pokebattler-CCC.js";'
-        'import"./assets/BossTile-DDD.js";'
-        'import"./assets/SomePage-EEE.js";'
-        'import"./assets/broken-FFF.js";'
-    )
-    pages = {
-        "https://www.pokebattler.com/raids": '<script src="/assets/index-AAA.js"></script>',
-        "https://www.pokebattler.com/assets/index-AAA.js": bundle,
-        "https://www.pokebattler.com/assets/pokebattler-CCC.js": chunk(16, "OLD"),
-        "https://www.pokebattler.com/assets/BossTile-DDD.js": "export const x=1;",
-        "https://www.pokebattler.com/assets/SomePage-EEE.js": chunk(2329),
-    }
-
-    class FakeResponse:
-        def __init__(self, text):
-            self.text = text
 
     class FakeSession:
-        def __init__(self):
-            self.seen = []
+        def __init__(self, payload=None, boom=False):
+            self.payload, self.boom = payload, boom
 
         def get(self, url, timeout=None):
-            self.seen.append(url)
-            if url.endswith("broken-FFF.js"):
-                raise requests.RequestException("502")
-            return FakeResponse(pages[url])
+            if self.boom:
+                raise availableraids.requests.RequestException("down")
+            return _FakeResponse(self.payload)
 
-    session = FakeSession()
-    icons = availableraids.fetch_icon_map(session)
-    assert len(icons) == 2329, f"sweep did not find the table: {len(icons)} entries"
-    assert "MON7" in icons and "OLD7" not in icons
-    # The stale known name is still probed first -- that is the shortcut.
-    assert session.seen[2].endswith("pokebattler-CCC.js"), session.seen
-    # An unreachable chunk must be skipped, not abort the sweep.
-    assert any(u.endswith("broken-FFF.js") for u in session.seen) or len(icons) == 2329
+    assert availableraids.fetch_icon_index(FakeSession(boom=True)) == {}
+    assert availableraids.fetch_icon_index(FakeSession({"tree": []})) == {}
+    assert availableraids.fetch_icon_index(FakeSession({})) == {}
 
-    # A bundle where nothing at all holds a table: empty map, no exception.
-    pages["https://www.pokebattler.com/assets/SomePage-EEE.js"] = "export const y=2;"
-    del pages["https://www.pokebattler.com/assets/pokebattler-CCC.js"]
-    pages["https://www.pokebattler.com/assets/index-AAA.js"] = (
-        'import"./assets/BossTile-DDD.js";import"./assets/SomePage-EEE.js";'
-    )
-    assert availableraids.fetch_icon_map(FakeSession()) == {}
-    print("OK: icon map sweeps the bundle when the names go stale")
+    # Too few species: still returned, but it must say so loudly rather than
+    # blank the site silently -- that was the old failure mode.
+    small = {"tree": [{"path": "pm1.icon.png"}]}
+    assert len(availableraids.fetch_icon_index(FakeSession(small))) == 1
+
+    print("OK: icon index survives a broken listing")
+
+
+class _FakeResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+    def raise_for_status(self):
+        return None
 
 
 def test_max_counter_table():
@@ -398,12 +370,17 @@ def test_build_raid_entries():
              "startDate": ms(timedelta(days=-1)), "endDate": ms(timedelta(days=1))},
         ],
     }
-    entries = build_raid_entries(blob, {"DIALGA": "pokemon_icon_483_00.png"})
+    entries = build_raid_entries(
+        blob,
+        {483: [(None, "pm483.icon.png")]},
+        {"DIALGA": 483, "PALKIA": 484},
+    )
     names = [entry["pokemon"] for entry in entries]
     assert names == ["Dialga", "Palkia"], names
     assert entries[0]["tier_raw"] == "RAID_LEVEL_5"
-    assert entries[0]["image"].endswith("/pokemon_icon_483_00.png")
-    # no icon in the table means no image, not a broken URL
+    assert entries[0]["image"].endswith("/pm483.icon.png")
+    # A species the listing has no file for gets no image, not a broken URL
+    # and above all not another species' picture.
     assert entries[1]["image"] is None
     assert entries[0]["start_utc"] and entries[0]["start_local"]
     print("OK: build_raid_entries")
@@ -988,8 +965,8 @@ def test_pvp_routes():
 if __name__ == "__main__":
     tests = [test_imports, test_wsgi_app, test_type_effectiveness,
              test_format_difficulty, test_humanize_tier, test_display_name,
-             test_is_current_tier, test_icon_map_picks_the_richest_chunk,
-             test_icon_map_sweeps_when_names_go_stale,
+             test_is_current_tier, test_icon_index_from_listing,
+             test_icon_index_survives_a_broken_listing,
              test_max_counter_table, test_saturated_estimators_are_dropped,
              test_icon_mirror_names_and_serving, test_max_battles_are_separated,
              test_build_raid_entries, test_format_local,

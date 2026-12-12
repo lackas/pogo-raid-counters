@@ -4,6 +4,10 @@ services:
     image: raid-app:latest
     volumes:
       - raids-data:/data
+      # Pokemon pictures, shared with pogoiv (~/src/pogoiv): both resolve
+      # names out of the same PokeMiners listing into the same filenames, so
+      # whichever mirrors a file first saves the other the fetch.
+      - pogo-icons:/data/icons
 #    ports:
 #      - "8000:8000"
     networks:
@@ -13,6 +17,8 @@ services:
 volumes:
   raids-data:
     external: false
+  pogo-icons:
+    external: true
 
 networks:
   wtb-shared:

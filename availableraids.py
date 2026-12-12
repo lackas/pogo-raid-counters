@@ -23,6 +23,7 @@ import logging
 import math
 import os
 import re
+import urllib.parse
 from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -33,7 +34,6 @@ POKEBATTLER_SITE = "https://www.pokebattler.com"
 FIGHT_API_BASE = "https://fight.pokebattler.com"
 RAIDS_API_URL = f"{FIGHT_API_BASE}/raids"
 POKEDEX_API_URL = f"{FIGHT_API_BASE}/pokemon"
-ICON_BASE_URL = "https://static.pokebattler.com/assets/pokemon/64"
 DEFAULT_OUTPUT = "available_raids.json"
 USER_AGENT = "Mozilla/5.0 (compatible; RaidFetcher/1.0; +https://www.pokebattler.com/)"
 
@@ -178,7 +178,11 @@ def build_schedule(blob: dict) -> dict[tuple[str, str], dict]:
     return schedule
 
 
-def build_raid_entries(blob: dict, icon_map: dict[str, str]) -> list[dict]:
+def build_raid_entries(
+    blob: dict,
+    icon_index: dict[int, list[tuple[str | None, str]]],
+    dex_map: dict[str, int],
+) -> list[dict]:
     schedule = build_schedule(blob)
     tz = source_tz()
     now_ms = datetime.now(UTC).timestamp() * 1000
@@ -220,7 +224,7 @@ def build_raid_entries(blob: dict, icon_map: dict[str, str]) -> list[dict]:
             raids.append(
                 {
                     "pokemon": display_name(slug),
-                    "image": icon_url(slug, icon_map),
+                    "image": icon_url(slug, icon_index, dex_map),
                     "start_local": format_local(start_ms, tz),
                     "end_local": format_local(end_ms, tz),
                     "start_utc": format_utc(start_ms),
@@ -238,147 +242,148 @@ def build_raid_entries(blob: dict, icon_map: dict[str, str]) -> list[dict]:
     return raids
 
 
-# Values in the icon table are game assets ("pokemon_icon_483_00.png" or
-# "pm/pm149.fMEGA.icon.png"); the same chunk also holds an alternative art set
-# whose values are bare "DIALGA.png" names, which this pattern skips.
-ICON_ENTRY_RE = re.compile(
-    r"([A-Z][A-Z0-9_]*):`((?:pokemon_icon_[0-9a-z_]+|pm/pm[0-9A-Za-z._]+)\.png)`"
-)
-
-
-# Chunks that have held the icon table, most recently first. It keeps moving:
-# out of `pokebattler-*` into a dedicated `pokemon-icons-*` chunk some time
-# before 2026-11-14, and into `raidTierList-*` before 2026-11-30. Each time
-# the abandoned chunk kept a handful of stale Mega entries, so the scrape
-# still "succeeded" and every boss silently lost its picture.
+# Icons come from PokeMiners, which mirrors the game's own assets, not from
+# Pokebattler. The old route went page -> entry bundle -> a hash-named JS
+# chunk holding a pokemonId -> filename table. That chunk moved twice
+# (`pokebattler-*` -> `pokemon-icons-*` -> `raidTierList-*`) and each move
+# left a decoy behind, so the scrape "succeeded" with a handful of stale
+# entries and every boss silently lost its picture. Worse, measured on
+# 2026-12-12, the table it produced was simply wrong for 127 PvP entries --
+# Aegislash, Alcremie, Archaludon, Calyrex and others all pointed at
+# pokemon_icon_201_00.png, which is Unown.
 #
-# These names are therefore only a shortcut, not the mechanism: they save the
-# sweep in `fetch_icon_map()` on a normal run. Keep the newest first and do
-# not delete the old ones -- probing a dead chunk costs one request.
-ICON_CHUNK_PATTERNS = (
-    r"assets/(raidTierList-[A-Za-z0-9_-]+\.js)",
-    r"assets/(pokemon-icons-[A-Za-z0-9_-]+\.js)",
-    r"assets/(pokebattler-[A-Za-z0-9_-]+\.js)",
+# PokeMiners publishes the complete file listing, so the mapping is a lookup
+# instead of a guess. That matters: some species exist *only* with a form
+# suffix (Aegislash has pm681.fBLADE and pm681.fSHIELD and no plain icon), so
+# a computed name would miss them.
+#
+# Several sets are published and this is the one to use. Measured 2026-12-12
+# by (Pokedex number, form) pair over the full listings:
+#
+#   Images/Pokemon (legacy)                       964 files
+#   Images/Pokemon/Addressable Assets            1311 pairs,  927 species
+#   Images/Pokemon - 256x256/Addressable Assets  1438 pairs,  964 species
+#
+# The 256x256 set is a strict superset of the other Addressable one -- not a
+# single pair is missing from it -- and it carries 37 species the smaller one
+# lacks (Barraskewda, Brambleghast, Grimmsnarl and so on). It also renders
+# better: the small set ships Deino at 68x131, which this site upscales to
+# 100px wide, against 256x256 padded square. Costs ~17 KB against 9 KB, once,
+# because every icon is mirrored.
+POKEMINERS_REPO = "https://api.github.com/repos/PokeMiners/pogo_assets"
+ICON_DIRECTORY = "Images/Pokemon - 256x256/Addressable Assets"
+# The subtree of just this directory: ~1.1 MB against 16 MB for the whole
+# repo tree, and GitHub reports it untruncated.
+ICON_TREE_URL = (
+    POKEMINERS_REPO
+    + "/git/trees/master:"
+    + urllib.parse.quote(ICON_DIRECTORY, safe="")
+)
+ICON_BASE_URL = (
+    "https://raw.githubusercontent.com/PokeMiners/pogo_assets/master/"
+    + urllib.parse.quote(ICON_DIRECTORY)
 )
 
-# Any chunk the entry bundle references, for the fallback sweep.
-ANY_CHUNK_RE = re.compile(r"assets/([A-Za-z0-9][A-Za-z0-9._-]*\.js)")
+# pm<dex>.icon.png, or pm<dex>.f<FORM>.icon.png. Shiny (".s"), costume
+# (".c<NAME>") and second-gender (".g2") variants carry extra segments and so
+# fail this match, which is the intent -- we want the plain species picture.
+ICON_FILE_RE = re.compile(r"\Apm(\d+)(?:\.f([A-Z0-9_]+))?\.icon\.png\Z")
 
-# Names that have held the table or sound like they might. Pure ordering for
-# the sweep -- it changes how many requests it takes to find the table, never
-# which table is found.
-ICON_CHUNK_HINTS = re.compile(r"icon|pokemon|sprite|raid|boss|tier", re.IGNORECASE)
-
-# Below this, assume we found a leftover rather than the real table. The real
-# one carried 2332 entries on 2026-11-14 and 2329 on 2026-11-30, the stale
-# chunks 10 and 16.
-MIN_ICON_ENTRIES = 100
+# Below this, assume the listing came back broken rather than serve a site
+# that lost its pictures. 964 Pokedex numbers had a usable icon on
+# 2026-12-12.
+MIN_ICON_SPECIES = 500
 
 
-def _tried_summary(tried: list[str]) -> str:
-    """Condense a probe log: 230 chunk names in a warning is unreadable."""
-    hits = [t for t in tried if not t.endswith("=0")]
-    return f"{len(tried)} chunks probed, non-empty: {', '.join(hits) or 'none'}"
-
-
-def _probe_icon_chunks(
-    session: requests.Session, names, best: dict[str, str] | None = None
-) -> tuple[dict[str, str], list[str]]:
-    """Fetch each chunk in turn and keep the richest icon table found.
-
-    Stops as soon as a table clears MIN_ICON_ENTRIES, so the sweep over the
-    whole bundle normally ends after a few requests. A chunk that fails to
-    load is noted and skipped: one 404 must not cost us the others.
-    """
-    best = dict(best or {})
-    tried: list[str] = []
+def parse_icon_listing(names) -> dict[int, list[tuple[str | None, str]]]:
+    """Pokedex number -> [(form or None, filename)], most specific first."""
+    index: dict[int, list[tuple[str | None, str]]] = {}
     for name in names:
-        if len(best) >= MIN_ICON_ENTRIES:
-            break
-        try:
-            chunk = session.get(f"{POKEBATTLER_SITE}/assets/{name}", timeout=30).text
-        except requests.RequestException as exc:
-            tried.append(f"{name}=error")
-            log.debug("Icon chunk %s unreachable: %s", name, exc)
+        match = ICON_FILE_RE.match(name)
+        if not match:
             continue
-        candidate = dict(ICON_ENTRY_RE.findall(chunk))
-        tried.append(f"{name}={len(candidate)}")
-        if len(candidate) > len(best):
-            best = candidate
-    return best, tried
+        index.setdefault(int(match.group(1)), []).append((match.group(2), name))
+    for entries in index.values():
+        # Longest form first, formless last: icon_name() takes the first
+        # match, and a longer form token is the more specific one
+        # (ICE_RIDER before ICE would be wrong the other way round).
+        entries.sort(key=lambda item: (-len(item[0] or ""), item[1]))
+    return index
 
 
-def fetch_icon_map(session: requests.Session) -> dict[str, str]:
-    """Best effort: Pokebattler's own pokemonId -> icon filename table.
+def fetch_icon_index(session: requests.Session) -> dict[int, list[tuple[str | None, str]]]:
+    """Best effort: PokeMiners' icon listing. {} on failure, never raises.
 
-    The table lives in a hash-named JS chunk, so it is discovered through the
-    page and the entry bundle rather than hardcoded. Icons are decoration, so
-    every failure here is a warning and an empty map, never a failed run.
+    Icons are decoration -- a failure here is a warning and a pictureless
+    run, never a failed one.
     """
     try:
-        html = session.get(f"{POKEBATTLER_SITE}/raids", timeout=20).text
-        entry_match = re.search(r'src="(/assets/index-[^"]+\.js)"', html)
-        if not entry_match:
-            raise RuntimeError("entry bundle not referenced in page")
-        bundle = session.get(f"{POKEBATTLER_SITE}{entry_match.group(1)}", timeout=30).text
-
-        known = list(
-            dict.fromkeys(
-                name
-                for pattern in ICON_CHUNK_PATTERNS
-                for name in re.findall(pattern, bundle)
-            )
-        )
-        best, tried = _probe_icon_chunks(session, known)
-
-        if len(best) < MIN_ICON_ENTRIES:
-            # The known names have gone stale again. Sweep every chunk the
-            # bundle references rather than serve a pictureless site until
-            # someone notices: ~230 requests, but only on the run where the
-            # shortcut stopped working, and the log then names the chunk to
-            # put at the top of ICON_CHUNK_PATTERNS.
+        payload = fetch_json(ICON_TREE_URL, session)
+        if payload.get("truncated"):
+            log.warning("Icon listing came back truncated -- names may be missing")
+        names = [
+            entry.get("path") or ""
+            for entry in payload.get("tree") or []
+            if (entry.get("path") or "").endswith(".icon.png")
+        ]
+        index = parse_icon_listing(names)
+        if len(index) < MIN_ICON_SPECIES:
             log.warning(
-                "Known icon chunks came up short (%s) -- sweeping the bundle",
-                _tried_summary(tried),
+                "Icon listing suspiciously small: %d species from %d files",
+                len(index), len(names),
             )
-            seen = set(known)
-            sweep = [
-                name
-                for name in sorted(
-                    dict.fromkeys(ANY_CHUNK_RE.findall(bundle)),
-                    key=lambda n: (not ICON_CHUNK_HINTS.search(n), n),
-                )
-                if name not in seen
-            ]
-            best, swept = _probe_icon_chunks(session, sweep, best)
-            tried += swept
-            found = [t for t in swept if not t.endswith("=0") and not t.endswith("=error")]
-            if found:
-                log.warning("Icon table now lives in: %s", ", ".join(found))
-
-        if not best:
-            raise RuntimeError(f"icon table not found ({_tried_summary(tried)})")
-        if len(best) < MIN_ICON_ENTRIES:
-            # Loud, because the symptom is invisible: bosses just lose their
-            # pictures and nothing else breaks.
-            log.warning(
-                "Icon table suspiciously small: %d entries (%s) -- Pokebattler "
-                "probably moved it out of the asset bundle entirely",
-                len(best), _tried_summary(tried),
-            )
-        log.info("Icon table: %d entries", len(best))
-        return best
-    except (requests.RequestException, RuntimeError) as exc:
-        log.warning("No boss icons this run: %s", exc)
+        else:
+            log.info("Icon listing: %d species, %d files", len(index), len(names))
+        return index
+    except (requests.RequestException, ValueError, AttributeError, TypeError) as exc:
+        log.warning("No icons this run: %s", exc)
         return {}
 
 
-def icon_url(slug: str, icon_map: dict[str, str]) -> str | None:
-    if not icon_map:
+def icon_name(
+    slug: str,
+    icon_index: dict[int, list[tuple[str | None, str]]],
+    dex_map: dict[str, int],
+) -> str | None:
+    """Pick the icon file for a Pokebattler pokemonId."""
+    if not icon_index or not slug:
         return None
     # Shadow bosses reuse the base icon, the same fallback the site applies.
-    filename = icon_map.get(slug) or icon_map.get(re.sub(r"_SHADOW_FORM$", "", slug))
+    base_slug = re.sub(r"_SHADOW_FORM\Z", "", slug)
+    dex = dex_map.get(slug) or dex_map.get(base_slug)
+    entries = icon_index.get(dex) if dex else None
+    if not entries:
+        return None
+    padded = f"_{base_slug}_"
+    for form, filename in entries:
+        if form and f"_{form}_" in padded:
+            return filename
+    for form, filename in entries:
+        if not form:
+            return filename
+    # Species published only as forms, e.g. Aegislash. Any of its own
+    # pictures beats none -- and beats the wrong species outright.
+    return entries[0][1]
+
+
+def icon_url(
+    slug: str,
+    icon_index: dict[int, list[tuple[str | None, str]]],
+    dex_map: dict[str, int],
+) -> str | None:
+    filename = icon_name(slug, icon_index, dex_map)
     return f"{ICON_BASE_URL}/{filename}" if filename else None
+
+
+def dex_map_from_pokedex(data: dict) -> dict[str, int]:
+    """pokemonId -> Pokedex number, which is how icons are addressed."""
+    out: dict[str, int] = {}
+    for mon in (data or {}).get("pokemon") or []:
+        pokemon_id = mon.get("pokemonId")
+        number = (mon.get("pokedex") or {}).get("pokemonNum")
+        if pokemon_id and isinstance(number, int):
+            out[pokemon_id] = number
+    return out
 
 
 # Pokebattler's Max Battle numbers come from a precomputed table shipped as a
@@ -723,7 +728,9 @@ def german_display_name(pokemon_id: str, dex: dict, german: dict[int, str]) -> s
 
 
 def build_pokemon_index(
-    data: dict, icon_map: dict[str, str], german: dict[int, str] | None = None
+    data: dict,
+    icon_index: dict[int, list[tuple[str | None, str]]],
+    german: dict[int, str] | None = None,
 ) -> list[dict]:
     """Every species with base stats, for the PvP IV calculator.
 
@@ -734,6 +741,7 @@ def build_pokemon_index(
     evolving it blows past 1500 as a Kingambit.
     """
     entries: list[dict] = []
+    dex_map = dex_map_from_pokedex(data)
     for mon in (data or {}).get("pokemon") or []:
         pokemon_id = mon.get("pokemonId")
         stats = mon.get("stats") or {}
@@ -766,7 +774,7 @@ def build_pokemon_index(
             # only be followed by going through the base species.
             "base": (mon.get("pokedex") or {}).get("pokemonId") or pokemon_id,
             "family": mon.get("familyId"),
-            "image": icon_url(pokemon_id, icon_map),
+            "image": icon_url(pokemon_id, icon_index, dex_map),
             "name_de": german_display_name(pokemon_id, mon.get("pokedex"), german or {}),
         })
     entries.sort(key=lambda entry: entry["name"])
@@ -855,14 +863,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     with create_session() as session:
         blob = fetch_json(args.url, session)
-        icon_map = fetch_icon_map(session)
-        raids = build_raid_entries(blob, icon_map)
+        # The pokedex comes first now: icons are addressed by Pokedex number,
+        # so the raid entries cannot get their pictures without it.
+        pokedex = fetch_pokedex(session)
+        dex_map = dex_map_from_pokedex(pokedex)
+        icon_index = fetch_icon_index(session)
+        raids = build_raid_entries(blob, icon_index, dex_map)
         if not raids:
             # Writing an empty file would quietly blank the site; leaving the
             # previous one in place lets the watchdog notice the staleness.
             print("No current raids found, keeping the previous data")
             return 1
-        pokedex = fetch_pokedex(session)
         populate_types(raids, type_map_from_pokedex(pokedex))
         populate_estimators(raids, session)
         populate_max_counters(raids, fetch_max_counters(session))
@@ -876,7 +887,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.pvp_output:
             try:
                 species = build_pokemon_index(
-                    pokedex, icon_map, fetch_german_names(session))
+                    pokedex, icon_index, fetch_german_names(session))
                 if args.icon_dir and species:
                     # ~1660 species against ~75 raid bosses, so this is
                     # budgeted: a few hundred per night, and after a week the
