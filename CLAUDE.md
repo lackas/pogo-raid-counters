@@ -70,6 +70,51 @@ pre-evolutions show on the way there.
   filenames into the same shared `pogo-icons` volume on demand, so the two
   fill it for each other.
 
+## Silhouette Game (`guess.py`, `/guess`)
+
+A third tool on the same app, and the only one that is a game rather than a
+calculator: it shows a species as a black silhouette, the room guesses, the
+page reveals the name. Built for guests at a table, so the whole round is
+reachable from the keyboard (Space reveals, `→` next, `R`/`F` score, `T` hint).
+
+- **It adds no data source.** Names, types and pictures all come from the PvP
+  species dump (`PVP_DATA_PATH`) and the shared icon mirror that already exist.
+  No new refresh job, no new fetch.
+- **The pool is not limited to mirrored icons.** An unmirrored entry keeps its
+  remote PokeMiners URL, so the game offered 1013 silhouettes over 956 species
+  from the first deploy (306 mirrored, 707 still remote on 2026-12-19) and
+  simply gets faster as the nightly `--pvp-icon-budget` fills the mirror.
+- **Dedup is by image, not by name.** Several dump entries share one icon file
+  (a species and its "(Normal)" variant), and two deck entries showing the same
+  picture with two different "correct" answers is the one bug a guessing game
+  cannot survive. On a collision the shortest name wins, which picks "Deoxys"
+  over "Deoxys (Normal)".
+- **`EXCLUDED_FORMS` is matched against the icon's form token as well as the
+  dump id**, because the two disagree: the hat Pikachu is
+  `PIKACHU_FLYING_5TH_ANNIV` in the dump but `pm25.fHAT.icon.png` in the
+  mirror. An id-only rule let it through, and extending the id list is the
+  naming-convention guesswork the icon listing exists to avoid. Mega,
+  Gigantamax, costume, seasonal and shadow forms go; **regional forms stay** —
+  Alolan Diglett and Hisuian Arcanine have their own names and artwork and are
+  the entries that separate real dex knowledge from Gen 1.
+- **The paren filter looks at the German name only.** This is load-bearing:
+  the English names of the regional forms we keep are themselves parenthesised
+  ("Rattata (Alolan)") while German builds them as a prefix
+  ("Alola-Rattfratz"), so testing the English name silently deletes every
+  Alolan, Galarian, Hisuian and Paldean entry. Covered by
+  `smoke_test.py::test_guess_pool_filters`.
+- **It shares the PvP language cookie** (`pvp_lang`) rather than keeping its
+  own. Same visitor, same question (German or English species names), so a
+  switch on either page holds on both. `?lang=de|en` sets it and redirects, as
+  on `/pvp`.
+- **The pool is served separately** at `/api/guess/index` with a 6-hour cache,
+  same reasoning as the PvP index: identical for every visitor, ~90 KB, while
+  the page itself varies by cookie and must not be cached.
+- Tests: `test_guess_pool_filters`, `test_guess_script_parses`,
+  `test_guess_styles_are_reachable`, `test_guess_routes`.
+- `guess.py` must be listed in the Dockerfile's `COPY` line — the build copies
+  modules by name, and a missing one fails every test with `No module named`.
+
 ## Infrastructure
 
 - Docker with gunicorn (2 workers, port 8000)

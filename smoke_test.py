@@ -962,6 +962,170 @@ def test_pvp_routes():
     print("OK: pvp routes")
 
 
+def _guess_fixture(tmp_path):
+    """A dump holding one of every case build_pool() has to decide about."""
+    import json
+    payload = {"pokemon": [
+        # Plain species, must be kept.
+        {"id": "ABRA", "slug": "abra", "name": "Abra", "name_de": "Abra",
+         "types": ["psychic"], "image": "/icons/pm63.icon.png"},
+        # Regional form: own name, own artwork, deliberately kept. Its English
+        # name is parenthesised, which must NOT disqualify it.
+        {"id": "RATTATA_ALOLA_FORM", "slug": "rattata-alola-form",
+         "name": "Rattata (Alolan)", "name_de": "Alola-Rattfratz",
+         "types": ["dark", "normal"], "image": "/icons/pm19.fALOLA.icon.png"},
+        # Dump noise sharing one picture with the real entry: both are dropped
+        # to one, and the shorter name must win.
+        {"id": "DEOXYS", "slug": "deoxys", "name": "Deoxys", "name_de": "Deoxys",
+         "types": ["psychic"], "image": "/icons/pm386.icon.png"},
+        {"id": "DEOXYS_NORMAL_FORM", "slug": "deoxys-normal-form",
+         "name": "Deoxys (Normal)", "name_de": "Deoxys (Normal)",
+         "types": ["psychic"], "image": "/icons/pm386.icon.png"},
+        # Excluded forms: same name with a prefix, often the same artwork.
+        {"id": "CHARIZARD_MEGA_X", "slug": "charizard-mega-x",
+         "name": "Mega Charizard X", "name_de": "Mega-Glurak X",
+         "types": ["fire", "dragon"], "image": "/icons/pm6.fMEGA_X.icon.png"},
+        {"id": "PIKACHU_GIGANTAMAX", "slug": "pikachu-gigantamax",
+         "name": "Gigantamax Pikachu", "name_de": "Gigadynamax-Pikachu",
+         "types": ["electric"], "image": "/icons/pm25.fGIGANTAMAX.icon.png"},
+        {"id": "PIKACHU_FLYING_5TH_ANNIV", "slug": "pikachu-hat",
+         "name": "Pikachu (Party Hat)", "name_de": "Pikachu mit Hut",
+         "types": ["electric"], "image": "/icons/pm25.fHAT.icon.png"},
+        {"id": "MEWTWO_SHADOW_FORM", "slug": "mewtwo-shadow",
+         "name": "Shadow Mewtwo", "name_de": "Crypto-Mewtu",
+         "types": ["psychic"], "image": "/icons/pm150.icon.png"},
+        # No picture at all: nothing to show, so not guessable.
+        {"id": "MISSINGNO", "slug": "missingno", "name": "Nothing",
+         "name_de": "Nichts", "types": [], "image": None},
+    ]}
+    path = os.path.join(tmp_path, "guess_pokemon.json")
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+    return path
+
+
+def test_guess_pool_filters():
+    """The pool keeps regional forms, drops Mega/Gigantamax/costume/shadow.
+
+    The regional-form case is the one worth a test: their English names are
+    parenthesised ("Rattata (Alolan)") exactly like the dump noise the filter
+    is meant to remove, so a paren rule applied to the English name would
+    quietly delete every Alolan, Galarian, Hisuian and Paldean entry and leave
+    a game that only knows Gen 1 spellings.
+    """
+    import tempfile
+
+    import guess
+    import pvp
+    with tempfile.TemporaryDirectory() as tmp:
+        index = pvp.load_pokemon(_guess_fixture(tmp))
+        pool = guess.build_pool(index)
+    names = {e["name_de"] for e in pool}
+
+    assert "Abra" in names, "plain species must be guessable"
+    assert "Alola-Rattfratz" in names, "regional forms must survive the paren filter"
+    assert "Deoxys" in names, "shortest name must win the image dedup"
+    assert "Deoxys (Normal)" not in names, "dump noise must be deduped away"
+    for gone in ("Mega-Glurak X", "Gigadynamax-Pikachu", "Pikachu mit Hut",
+                 "Crypto-Mewtu", "Nichts"):
+        assert gone not in names, f"{gone} must not be in the pool"
+
+    images = [e["image"] for e in pool]
+    assert len(images) == len(set(images)), "one entry per picture, or two answers collide"
+    by_name = {e["name_de"]: e for e in pool}
+    assert by_name["Abra"]["dex"] == 63, "dex is read off the icon filename"
+    assert by_name["Alola-Rattfratz"]["dex"] == 19, "form suffix must not break the dex"
+    assert guess.generation_of(by_name["Abra"]["dex"]) == 1
+    print("OK: guess pool filters")
+
+
+def test_guess_script_parses():
+    """Parse the game script, including the interpolated preamble.
+
+    Same reasoning as test_pvp_script_parses: a syntax error here returns 200
+    with a dead page and no Python test would notice. The whole <script> is
+    checked, not just the template, because the language strings are spliced
+    in with an f-string and a stray quote there breaks the same way.
+    """
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+
+    import guess
+    node = shutil.which("node")
+    if not node:
+        print("SKIP: guess script parse (no node)")
+        return
+    for lang in ("de", "en"):
+        _body, script = guess.render_guess_page(lang)
+        code = re.sub(r"^<script>|</script>$", "", script.strip())
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as handle:
+            handle.write(code)
+            path = handle.name
+        try:
+            result = subprocess.run([node, "--check", path], capture_output=True,
+                                    text=True, check=False)
+            assert result.returncode == 0, \
+                f"guess script ({lang}) does not parse:\n{result.stderr}"
+        finally:
+            os.unlink(path)
+    print("OK: guess script parses")
+
+
+def test_guess_styles_are_reachable():
+    """Every class the game stylesheet targets must exist in the markup."""
+    import re
+
+    import guess
+    body, script = guess.render_guess_page("de")
+    targeted = set(re.findall(r"\.([a-z][a-z0-9-]+)\s*\{", guess.GUESS_STYLES))
+    used = set()
+    for attr in re.findall(r'class="([^"]*)"', body + script):
+        used.update(attr.split())
+    # The script builds some of these with classList/string concatenation.
+    used.update(re.findall(r'["\']([a-z][a-z0-9-]+)["\']', script))
+    missing = sorted(targeted - used)
+    assert not missing, f"stylesheet targets classes nothing carries: {missing}"
+    print("OK: guess styles are reachable")
+
+
+def test_guess_routes():
+    """/guess renders, /api/guess/index is JSON and cacheable, ?lang= sticks."""
+    import json
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        os.environ["PVP_DATA_PATH"] = _guess_fixture(tmp)
+        try:
+            page = _call("/guess")
+            assert page["status"] == "200 OK", f"unexpected status: {page['status']}"
+            html = page["body"].decode()
+            assert "Wer ist das?" in html, "missing game heading"
+            assert "/api/guess/index" in html, "page must fetch the pool"
+            assert page["headers"].get("Cache-Control") == "no-cache", \
+                "the page varies by cookie and must not be cached"
+
+            api = _call("/api/guess/index")
+            assert api["status"] == "200 OK"
+            assert api["headers"].get("Content-Type", "").startswith("application/json")
+            assert "max-age" in api["headers"].get("Cache-Control", ""), \
+                "the pool is identical for everyone and must be cacheable"
+            data = json.loads(api["body"])
+            assert data["pokemon"], "pool must not be empty"
+            assert len(data["pokemon"][0]) == 5, "entry shape is [dex, en, de, icon, types]"
+            assert data["generations"], "generation table must travel with the pool"
+
+            switch = _call("/guess", "lang=en")
+            assert switch["status"] == "302 Found", "?lang= must redirect"
+            assert "pvp_lang=en" in switch["headers"].get("Set-Cookie", ""), \
+                "the game shares the PvP language cookie"
+            assert switch["headers"].get("Location") == "/guess"
+        finally:
+            os.environ.pop("PVP_DATA_PATH", None)
+    print("OK: guess routes")
+
+
 if __name__ == "__main__":
     tests = [test_imports, test_wsgi_app, test_type_effectiveness,
              test_format_difficulty, test_humanize_tier, test_display_name,
@@ -977,7 +1141,9 @@ if __name__ == "__main__":
              test_pvp_script_parses,
              test_pvp_script_guards_missing_dom, test_pvp_language,
              test_pvp_no_downgrade,
-             test_pvp_routes]
+             test_pvp_routes,
+             test_guess_pool_filters, test_guess_script_parses,
+             test_guess_styles_are_reachable, test_guess_routes]
     failed = 0
     for test in tests:
         try:

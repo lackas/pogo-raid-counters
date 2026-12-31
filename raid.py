@@ -11,6 +11,7 @@ from urllib.parse import parse_qs
 from wsgiref.handlers import CGIHandler
 from zoneinfo import ZoneInfo
 
+import guess
 import pvp
 
 # List of all Pokémon Go types
@@ -632,6 +633,11 @@ API_HELP = {
         ),
         "/api/effectiveness/<type>": "Effective attackers against a single boss type.",
         "/api/effectiveness/<type1>/<type2>": "Effective attackers against a dual-type boss.",
+        "/api/guess/index": (
+            "Species pool for the silhouette game at /guess: one array per entry, "
+            "[dex, English name, German name, icon, types]. Mega, Gigantamax, "
+            "costume and shadow forms are excluded, regional forms are kept."
+        ),
     },
     "types": sorted(pokemon_types),
 }
@@ -686,6 +692,8 @@ def api_response(start_response, path_parts, params):
     section = path_parts[0]
     if section == 'pvp' and len(path_parts) > 1 and path_parts[1] == 'index':
         return pvp_index_response(start_response)
+    if section == 'guess' and len(path_parts) > 1 and path_parts[1] == 'index':
+        return guess_index_response(start_response)
     if section in ('raids', 'maxbattles'):
         state = (params.get('state', [''])[0] or '').strip().lower() or None
         if state and state not in {'active', 'upcoming'}:
@@ -798,7 +806,8 @@ def pvp_response(start_response, path_parts, environ=None, params=None):
         + '<style>' + pvp.PVP_STYLES + '\n        ' + TYPE_BADGE_STYLES + '</style>'
         + '</head><body><main class="container">'
         + '<nav><ul><li><strong>PvP-Rechner</strong></li></ul>'
-        + '<ul><li><a href="/">Raids</a></li></ul></nav>'
+        + '<ul><li><a href="/">Raids</a></li>'
+        + '<li><a href="/guess">Wer ist das?</a></li></ul></nav>'
         + body
         + '</main>' + script + '</body></html>'
     )
@@ -820,6 +829,83 @@ def pvp_response(start_response, path_parts, environ=None, params=None):
     return [encoded]
 
 
+GUESS_HEAD = (
+    '<!DOCTYPE html><html lang="de"><head><meta charset="utf-8">'
+    '<meta name="viewport" content="width=device-width, initial-scale=1.0">'
+    '<title>Wer ist das? – Pokémon Go</title>'
+    '<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.min.css">'
+)
+
+
+def guess_index_response(start_response):
+    """Species pool for the guessing game. Same caching logic as the PvP index.
+
+    ~1250 entries, identical for every visitor and only changed by the nightly
+    refresh, so it is served apart from the page and may be cached. The page
+    itself must not be (it varies by language cookie).
+    """
+    payload = guess.pool_payload(pvp.load_pokemon())
+    encoded = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+    start_response('200 OK', [
+        ('Content-Type', 'application/json; charset=utf-8'),
+        ('Content-Length', str(len(encoded))),
+        ('Cache-Control', 'public, max-age=21600'),
+    ])
+    return [encoded]
+
+
+def guess_response(start_response, environ=None, params=None):
+    """/guess — the silhouette game.
+
+    Shares the PvP language cookie rather than keeping its own: it is the same
+    visitor and the same question (German or English species names), so a
+    switch on either page should hold on both.
+    """
+    environ = environ or {}
+    requested = (params or {}).get('lang', [''])[0]
+    if requested:
+        lang = pvp.pick_lang(requested)
+        start_response('302 Found', [
+            ('Location', guess.GUESS_ROUTE),
+            ('Set-Cookie',
+             (f"{pvp.LANG_COOKIE}={lang}; Path=/; Max-Age=31536000; "
+              "SameSite=Lax")),
+        ])
+        return [b'']
+
+    lang = pvp.choose_lang(environ.get('HTTP_COOKIE'),
+                           environ.get('HTTP_ACCEPT_LANGUAGE'))
+    index = pvp.load_pokemon()
+    labels = guess.text(lang)
+    body, script = guess.render_guess_page(lang, has_data=bool(index))
+    other = 'en' if lang == 'de' else 'de'
+    page = (
+        GUESS_HEAD.replace('lang="de"', f'lang="{lang}"')
+        + '<style>' + guess.GUESS_STYLES + '\n        ' + TYPE_BADGE_STYLES + '</style>'
+        + '</head><body><main class="container">'
+        + f'<nav><ul><li><strong>{labels["title"]}</strong></li></ul><ul>'
+        + '<li><a href="/">Raids</a></li>'
+        + '<li><a href="/pvp">PvP</a></li>'
+        + f'<li><a href="?lang={other}">{other.upper()}</a></li>'
+        + '</ul></nav>'
+        + body
+        + '</main>' + script + '</body></html>'
+    )
+    encoded = page.encode('utf-8')
+    start_response('200 OK', [
+        ('Content-Type', 'text/html; charset=utf-8'),
+        ('Content-Length', str(len(encoded))),
+        ('X-Content-Type-Options', 'nosniff'),
+        ('X-Frame-Options', 'DENY'),
+        ('Referrer-Policy', 'strict-origin-when-cross-origin'),
+        # Same reasoning as the PvP page: it varies by cookie and ships its own
+        # CSS and JS inline, so a heuristically cached copy is a stale app.
+        ('Cache-Control', 'no-cache'),
+        ('Vary', 'Cookie, Accept-Language'),
+    ])
+    return [encoded]
+
+
 def application(environ, start_response):
     params = parse_qs(environ.get('QUERY_STRING', ''), keep_blank_values=True)
     path_info = environ.get('PATH_INFO', '').strip('/')
@@ -833,6 +919,8 @@ def application(environ, start_response):
     if path_info == 'pvp' or path_info.startswith('pvp/'):
         pvp_parts = [p for p in path_info.split('/') if p][1:]
         return pvp_response(start_response, pvp_parts, environ, params)
+    if path_info == 'guess':
+        return guess_response(start_response, environ, params)
     path_parts = [normalize_type(part) for part in path_info.split('/') if part]
     raid_type1 = path_parts[0] if path_parts else ''
     raid_type2 = path_parts[1] if len(path_parts) > 1 else ''
@@ -893,7 +981,8 @@ def application(environ, start_response):
         '<body>',
         '<main class="container">',
         ('<nav><ul><li><strong>Raid Helper</strong></li></ul>'
-         '<ul><li><a href="/pvp">PvP-Rechner</a></li></ul></nav>')
+         '<ul><li><a href="/pvp">PvP-Rechner</a></li>'
+         '<li><a href="/guess">Wer ist das?</a></li></ul></nav>')
     ]
 
     raid_list = load_available_raids()
